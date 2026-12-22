@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Işıyan Lilyum — ASCII Neon Sanat</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #040203;
+      color: #f4d6e6;
+      font-family: Consolas, "JetBrains Mono", "Courier New", monospace;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      user-select: none;
+    }
+    #wrap {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      max-width: 100%;
+      max-height: 100%;
+      box-shadow: 0 0 60px rgba(255, 80, 160, 0.18);
+    }
+    #ui {
+      position: fixed;
+      bottom: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 8px;
+      z-index: 10;
+      background: rgba(15, 6, 12, 0.78);
+      border: 1px solid rgba(255, 130, 190, 0.3);
+      padding: 7px 13px;
+      border-radius: 999px;
+      backdrop-filter: blur(8px);
+    }
+    button {
+      background: rgba(255, 105, 170, 0.14);
+      color: #ffd8eb;
+      border: 1px solid rgba(255, 120, 185, 0.38);
+      padding: 6px 13px;
+      border-radius: 999px;
+      font-family: inherit;
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    button.active, button:active {
+      background: #e84388;
+      color: #fff;
+      border-color: #ff82b8;
+      box-shadow: 0 0 14px rgba(232, 67, 136, 0.65);
+    }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="scene"></canvas>
+  </div>
+  <div id="ui">
+    <button id="btnBud">Tomurcuk</button>
+    <button id="btnBloom">Açıl</button>
+    <button id="btnReplay">↺ Tekrar</button>
+    <button id="savePng">PNG</button>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("scene");
+    const ctx = canvas.getContext("2d");
+
+    const W = 720;
+    const H = 1280;
+    canvas.width = W;
+    canvas.height = H;
+
+    const CELL = 8;
+    const COLS = Math.floor(W / CELL);
+    const ROWS = Math.floor(H / CELL);
+
+    const RAMP_PETAL = " .,:;+*#";
+    const RAMP_STEM = " .,:;+*";
+    const RAMP_SMOKE = " .,:;~";
+
+    let animTime = 0;
+    let lastTs = performance.now();
+    let mode = "auto"; // "auto" | "bud" | "bloom"
+    let manualBloom = 0;
+
+    function mulberry32(seed) {
+      return function () {
+        let t = (seed += 0x6d2b79f5);
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    const rand = mulberry32(11);
+
+    const sparkles = Array.from({ length: 190 }, () => ({
+      x: 0.1 + rand() * 0.8,
+      y: 0.22 + rand() * 0.68,
+      phase: rand() * Math.PI * 2,
+      speed: 1.4 + rand() * 2.4,
+      pink: rand() > 0.3
+    }));
+
+    const fibers = Array.from({ length: 75 }, () => {
+      const targetX = 0.14 + rand() * 0.72;
+      const targetY = 0.28 + rand() * 0.56;
+      return {
+        p0: [0.56, 0.96],
+        p1: [0.56 + (rand() - 0.5) * 0.25, 0.80 - rand() * 0.15],
+        p2: [targetX + (rand() - 0.5) * 0.22, targetY + 0.14],
+        p3: [targetX, targetY],
+        phase: rand() * Math.PI * 2,
+        hue: rand()
+      };
+    });
+
+    function cubicBezier(p0, p1, p2, p3, t) {
+      const u = 1 - t;
+      const tt = t * t;
+      const uu = u * u;
+      return [
+        uuu_x = (uu * u) * p0[0] + 3 * uu * t * p1[0] + 3 * u * tt * p2[0] + (tt * t) * p3[0],
+        uuu_y = (uu * u) * p0[1] + 3 * uu * t * p1[1] + 3 * u * tt * p2[1] + (tt * t) * p3[1]
+      ];
+    }
+
+    function smoothstep(lo, hi, x) {
+      const t = Math.max(0, Math.min(1, (x - lo) / (hi - lo)));
+      return t * t * (3 - 2 * t);
+    }
+
+    function mixColor(c1, c2, t) {
+      return [
+        c1[0] + (c2[0] - c1[0]) * t,
+        c1[1] + (c2[1] - c1[1]) * t,
+        c1[2] + (c2[2] - c1[2]) * t
+      ];
+    }
+
+    const lumGrid = new Float32Array(COLS * ROWS);
+    const colGrid = new Float32Array(COLS * ROWS * 3);
+    const typeGrid = new Uint8Array(COLS * ROWS);
+
+    function splat(nx, ny, r, g, b, lum, type) {
+      const cx = Math.floor(nx * COLS);
+      const cy = Math.floor(ny * ROWS);
+      if (cx < 0 || cx >= COLS || cy < 0 || cy >= ROWS) return;
+      const idx = cy * COLS + cx;
+      if (lum > lumGrid[idx]) {
+        lumGrid[idx] = lum;
+        typeGrid[idx] = type;
+      }
+      const cIdx = idx * 3;
+      colGrid[cIdx] = Math.min(255, colGrid[cIdx] + r);
+      colGrid[cIdx + 1] = Math.min(255, colGrid[cIdx + 1] + g);
+      colGrid[cIdx + 2] = Math.min(255, colGrid[cIdx + 2] + b);
+    }
+
+    // Kapalı tomurcuktan (bloom = 0) tam açılmış Işıyan Lilyum'a (bloom = 1) dönüşen çizim
+    function drawLily(cx, cy, scale, rotBase, tilt, time, pulseOffset, bloom) {
+      const petals = 6;
+      const pulse = 0.88 + 0.12 * Math.sin(time * 2.1 + pulseOffset);
+
+      // Kapalıyken taç yapraklar yukarı doğru tek bir zarif tomurcuk konisi oluşturur
+      const budAngle = -Math.PI * 0.46;
+
+      for (let p = 0; p < petals; p++) {
+        const isInner = p % 2 === 0;
+        const openAngle = rotBase + (p * Math.PI * 2) / petals + Math.sin(time * 0.7 + p) * 0.02 * bloom;
+        const petalBudAngle = budAngle + ((p - 2.5) * 0.055);
+        const curAngle = petalBudAngle + (openAngle - petalBudAngle) * bloom;
+
+        const length = scale * (isInner ? 1.0 : 0.94) * (0.76 + 0.24 * bloom);
+        const maxW = scale * (isInner ? 0.34 : 0.27) * (0.34 + 0.66 * bloom);
+        const curTilt = 1.0 - (1.0 - tilt) * bloom;
+
+        const sSteps = 54;
+        const vSteps = 22;
+
+        for (let si = 0; si <= sSteps; si++) {
+          const s = si / sSteps;
+          const spread = Math.sin(s * Math.PI * 0.62) * length;
+          const arch = Math.sin(s * Math.PI) * scale * 0.14 * bloom;
+          const halfW = maxW * Math.pow(Math.sin(Math.PI * Math.pow(s, 0.82)), 0.72);
+
+          for (let vi = -vSteps; vi <= vSteps; vi++) {
+            const v = vi / vSteps;
+            const across = v * halfW;
+
+            const ruffle = Math.sin(s * 14 + p) * 0.004 * Math.abs(v) * bloom;
+            const lx = Math.cos(curAngle) * spread - Math.sin(curAngle) * (across + ruffle);
+            const ly = (Math.sin(curAngle) * spread + Math.cos(curAngle) * (across + ruffle)) * curTilt - arch;
+
+            const px = cx + lx;
+            const py = cy + ly;
+
+            const absV = Math.abs(v);
+            const rim = smoothstep(0.78, 1.0, absV) + smoothstep(0.92, 1.0, s) * 0.6;
+            const midrib = Math.exp(-Math.pow(v / 0.12, 2)) * smoothstep(0.95, 0.2, s);
+            const throat = smoothstep(0.32, 0.02, s);
+            const vein = Math.pow(0.5 + 0.5 * Math.cos(Math.PI * 6 * v + 2.2 * s * Math.sign(v)), 8) * 0.35;
+
+            let col = mixColor([215, 52, 128], [248, 108, 172], smoothstep(0.15, 0.85, s));
+            col = mixColor(col, [255, 210, 232], Math.min(1, midrib * 0.65 + vein));
+            col = mixColor(col, [255, 238, 246], Math.min(1, rim * 0.95));
+            col = mixColor(col, [255, 236, 224], throat * 0.7);
+
+            const lum = (0.38 + rim * 0.55 + midrib * 0.35 + throat * 0.25) * pulse;
+            splat(px, py, col[0] * lum * 0.55, col[1] * lum * 0.55, col[2] * lum * 0.55, lum, 3);
+          }
+        }
+      }
+
+      // Ercikler (sadece çiçek açılmaya başladığında ortaya çıkar)
+      if (bloom > 0.25) {
+        const stFactor = smoothstep(0.25, 0.9, bloom);
+        for (let st = 0; st < 6; st++) {
+          const ang = rotBase + (st * Math.PI * 2) / 6 + 0.28;
+          const reach = scale * 0.66 * stFactor;
+          for (let i = 0; i <= 24; i++) {
+            const t = i / 24;
+            const sx = cx + Math.cos(ang) * reach * t;
+            const sy = cy + Math.sin(ang) * reach * t * tilt - Math.sin(t * Math.PI * 0.8) * scale * 0.18 * stFactor;
+            splat(sx, sy, 180 * stFactor, 165 * stFactor, 145 * stFactor, 0.72 * pulse * stFactor, 2);
+            if (i >= 21) {
+              splat(sx + 0.004, sy, 235 * stFactor, 130 * stFactor, 68 * stFactor, 0.92 * pulse * stFactor, 3);
+              splat(sx - 0.004, sy, 210 * stFactor, 80 * stFactor, 95 * stFactor, 0.88 * pulse * stFactor, 3);
+            }
+          }
+        }
+      }
+    }
+
+    function drawBud(bx, by, len, angle, time) {
+      const pulse = 0.9 + 0.1 * Math.sin(time * 2.4 + 1.5);
+      for (let i = 0; i <= 36; i++) {
+        const s = i / 36;
+        const w = len * 0.22 * Math.sin(Math.pow(s, 0.75) * Math.PI);
+        const dx = Math.cos(angle) * len * s;
+        const dy = Math.sin(angle) * len * s;
+        for (let vi = -8; vi <= 8; vi++) {
+          const v = vi / 8;
+          const ox = -Math.sin(angle) * w * v;
+          const oy = Math.cos(angle) * w * v;
+          const seam = Math.exp(-Math.pow(v / 0.18, 2));
+          const col = mixColor([218, 74, 138], [255, 215, 235], seam * 0.85 + s * 0.25);
+          const lum = (0.45 + seam * 0.55) * pulse;
+          splat(bx + dx + ox, by + dy + oy, col[0] * lum * 0.55, col[1] * lum * 0.55, col[2] * lum * 0.55, lum, 3);
+        }
+      }
+    }
+
+    function drawStemAndLeaves(time, grow) {
+      const stems = [
+        [[0.53, 0.34], [0.55, 0.52], [0.58, 0.74], [0.57, 0.96]],
+        [[0.31, 0.61], [0.42, 0.72], [0.52, 0.84], [0.56, 0.96]],
+        [[0.68, 0.69], [0.66, 0.78], [0.62, 0.87], [0.58, 0.96]]
+      ];
+
+      stems.forEach((pts, idx) => {
+        const flow = (time * 0.55 + idx * 0.3) % 1;
+        const maxStep = Math.floor(80 * grow);
+        for (let i = 0; i <= maxStep; i++) {
+          const t = 1 - i / 80;
+          const [x, y] = cubicBezier(pts[0], pts[1], pts[2], pts[3], t);
+          const pulse = 0.55 + 0.45 * Math.exp(-Math.pow((1 - t - flow) / 0.14, 2));
+          for (let w = -1; w <= 1; w++) {
+            splat(x + w * 0.003, y, 120 * pulse, 185 * pulse, 110 * pulse, 0.52 * pulse, 2);
+          }
+        }
+      });
+
+      const leaves = [
+        [[0.55, 0.45], [0.68, 0.41], [0.82, 0.38], [0.93, 0.33]],
+        [[0.57, 0.71], [0.71, 0.66], [0.84, 0.61], [0.95, 0.54]],
+        [[0.55, 0.79], [0.42, 0.75], [0.29, 0.72], [0.16, 0.65]],
+        [[0.58, 0.86], [0.67, 0.79], [0.77, 0.75], [0.88, 0.71]]
+      ];
+
+      const leafGrow = smoothstep(0.25, 1.0, grow);
+      if (leafGrow <= 0.02) return;
+
+      leaves.forEach((pts) => {
+        const steps = Math.floor(50 * leafGrow);
+        for (let i = 0; i <= steps; i++) {
+          const s = i / 50;
+          const [x, y] = cubicBezier(pts[0], pts[1], pts[2], pts[3], s);
+          const half = 0.026 * Math.pow(Math.sin(Math.PI * Math.pow(s / Math.max(0.01, leafGrow), 0.8)), 0.7);
+          for (let vi = -5; vi <= 5; vi++) {
+            const v = vi / 5;
+            const rim = smoothstep(0.65, 1.0, Math.abs(v));
+            const col = mixColor([115, 175, 108], [215, 250, 200], rim);
+            const lum = 0.42 + rim * 0.4;
+            splat(x, y + v * half, col[0] * lum * 0.55, col[1] * lum * 0.55, col[2] * lum * 0.55, lum, 2);
+          }
+        }
+      });
+    }
+
+    function drawSmokeAndFibers(time) {
+      for (let r = 0; r < ROWS; r++) {
+        const ny = r / ROWS;
+        for (let c = 0; c < COLS; c++) {
+          const nx = c / COLS;
+          const wave1 = Math.sin(nx * 7.5 + ny * 5.0 - time * 0.65);
+          const wave2 = Math.cos(nx * 11.0 - ny * 8.0 + time * 0.45);
+          const ridge = Math.pow(Math.max(0, 1 - Math.abs(wave1 + wave2) * 0.75), 5);
+          const envelope = smoothstep(0.1, 0.45, ny) * smoothstep(0.98, 0.55, ny) * smoothstep(0.02, 0.3, nx) * smoothstep(0.98, 0.7, nx);
+          const lum = ridge * envelope * 0.48;
+          if (lum > 0.05) {
+            splat(nx, ny, 165 * lum, 78 * lum, 118 * lum, lum, 1);
+          }
+        }
+      }
+
+      fibers.forEach((f) => {
+        const head = (time * 0.38 + f.phase) % 1.25;
+        for (let i = 0; i <= 34; i++) {
+          const t = i / 34;
+          const dist = Math.abs(t - head);
+          if (dist > 0.28) continue;
+          const glow = Math.exp(-Math.pow(dist / 0.11, 2));
+          const [x, y] = cubicBezier(f.p0, f.p1, f.p2, f.p3, t);
+          const col = f.hue > 0.45 ? [255, 205, 165] : [255, 175, 215];
+          splat(x, y, col[0] * glow * 0.5, col[1] * glow * 0.5, col[2] * glow * 0.5, glow * 0.72, 2);
+        }
+      });
+
+      sparkles.forEach((sp) => {
+        const twinkle = Math.pow(0.5 + 0.5 * Math.sin(time * sp.speed + sp.phase), 6);
+        if (twinkle < 0.15) return;
+        const c = sp.pink ? [255, 165, 215] : [255, 245, 252];
+        splat(sp.x, sp.y, c[0] * twinkle, c[1] * twinkle, c[2] * twinkle, twinkle * 0.98, 4);
+      });
+    }
+
+    const charCanvas = document.createElement("canvas");
+    charCanvas.width = W;
+    charCanvas.height = H;
+    const charCtx = charCanvas.getContext("2d");
+
+    const btnBud = document.getElementById("btnBud");
+    const btnBloom = document.getElementById("btnBloom");
+
+    function easeOutCubic(t) {
+      return 1 - Math.pow(1 - t, 3);
+    }
+
+    function render(time, grow, bloom) {
+      lumGrid.fill(0);
+      colGrid.fill(0);
+      typeGrid.fill(0);
+
+      drawSmokeAndFibers(time);
+      drawStemAndLeaves(time, grow);
+
+      if (grow > 0.35) {
+        const flowerAppear = smoothstep(0.35, 0.85, grow);
+        drawLily(0.53, 0.33, 0.24 * flowerAppear, 0.18 + Math.sin(time * 0.4) * 0.04, 0.88, time, 0.0, bloom);
+        drawLily(0.30, 0.60, 0.21 * flowerAppear, -0.35 + Math.cos(time * 0.35) * 0.04, 0.84, time, 1.8, bloom);
+        drawBud(0.68, 0.69, 0.17 * flowerAppear, -1.18 + Math.sin(time * 0.5) * 0.03, time);
+      }
+
+      charCtx.clearRect(0, 0, W, H);
+      charCtx.font = `bold ${CELL + 1}px Consolas, "JetBrains Mono", monospace`;
+      charCtx.textAlign = "center";
+      charCtx.textBaseline = "middle";
+
+      for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+          const idx = r * COLS + c;
+          const lum = Math.min(1, lumGrid[idx]);
+          if (lum < 0.06) continue;
+
+          const t = typeGrid[idx];
+          let ramp = RAMP_PETAL;
+          if (t === 1) ramp = RAMP_SMOKE;
+          else if (t === 2) ramp = RAMP_STEM;
+
+          const chIdx = Math.min(ramp.length - 1, Math.floor(lum * ramp.length));
+          const ch = t === 4 && lum > 0.75 ? "✦" : ramp[chIdx];
+          if (ch === " ") continue;
+
+          const cIdx = idx * 3;
+          const boost = 1.15;
+          const cr = Math.min(255, Math.floor(colGrid[cIdx] * boost));
+          const cg = Math.min(255, Math.floor(colGrid[cIdx + 1] * boost));
+          const cb = Math.min(255, Math.floor(colGrid[cIdx + 2] * boost));
+
+          charCtx.fillStyle = `rgb(${cr},${cg},${cb})`;
+          charCtx.fillText(ch, c * CELL + CELL * 0.5, r * CELL + CELL * 0.5);
+        }
+      }
+
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = "#040203";
+      ctx.fillRect(0, 0, W, H);
+
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+
+      ctx.filter = "blur(18px)";
+      ctx.globalAlpha = 0.55;
+      ctx.drawImage(charCanvas, 0, 0);
+
+      ctx.filter = "blur(6px)";
+      ctx.globalAlpha = 0.65;
+      ctx.drawImage(charCanvas, 0, 0);
+
+      ctx.filter = "none";
+      ctx.globalAlpha = 1.0;
+      ctx.drawImage(charCanvas, 0, 0);
+      ctx.restore();
+    }
+
+    function loop(now) {
+      const dt = Math.min(0.05, (now - lastTs) / 1000);
+      lastTs = now;
+      animTime += dt;
+
+      let grow = 1;
+      let bloom = 0;
+
+      if (mode === "auto") {
+        // 0 - 1.2 sn: Saplar yükselir ve kapalı tomurcuklar oluşur
+        // 1.2 - 3.6 sn: Kapalı tomurcuklar hızla açılarak tam Işıyan Lilyum haline gelir
+        grow = Math.min(1, animTime / 1.2);
+        const rawBloom = Math.max(0, Math.min(1, (animTime - 1.1) / 2.5));
+        bloom = easeOutCubic(rawBloom);
+      } else if (mode === "bud") {
+        manualBloom += (0 - manualBloom) * Math.min(1, dt * 6);
+        bloom = manualBloom;
+      } else {
+        manualBloom += (1 - manualBloom) * Math.min(1, dt * 5);
+        bloom = manualBloom;
+      }
+
+      btnBud.classList.toggle("active", bloom < 0.5);
+      btnBloom.classList.toggle("active", bloom >= 0.5);
+
+      render(animTime, grow, bloom);
+      requestAnimationFrame(loop);
+    }
+
+    btnBud.addEventListener("click", () => {
+      manualBloom = btnBloom.classList.contains("active") ? 1 : 0;
+      mode = "bud";
+    });
+
+    btnBloom.addEventListener("click", () => {
+      manualBloom = btnBloom.classList.contains("active") ? 1 : 0;
+      mode = "bloom";
+    });
+
+    document.getElementById("btnReplay").addEventListener("click", () => {
+      animTime = 0;
+      mode = "auto";
+    });
+
+    document.getElementById("savePng").addEventListener("click", () => {
+      const link = document.createElement("a");
+      link.download = "isiyan-lilyum.png";
+      link.href = canvas.toDataURL("image/png");
+      link.click();
+    });
+
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
